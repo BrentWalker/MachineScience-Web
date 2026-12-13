@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#313043">
+<title>Machine Science</title>
+<link rel="stylesheet" href="ui/style.css">
+</head>
+<body>
+<div id="stage">
+  <div id="app">
+    <header>
+      <div class="transport">
+        <button id="play" class="round" aria-label="play">
+          <svg viewBox="0 0 20 20"><path class="i-play" d="M7 5 L15 10 L7 15 Z" fill="currentColor"/><g class="i-stop"><rect x="5.5" y="5.5" width="9" height="9" rx="1" fill="currentColor"/></g></svg>
+        </button>
+        <div class="seg" id="source">
+          <button data-src="beat" class="on">beat</button>
+          <button data-src="file">file</button>
+          <button data-src="mic">mic</button>
+        </div>
+        <button id="keyBtn" class="chip on" title="Built-in kick feeding the Ducker sidechain">key</button>
+        <input type="file" id="fileInput" accept="audio/*" hidden>
+      </div>
+      <div class="titles">
+        <h1>Machine Science</h1>
+        <div class="subtitle">machine room bus</div>
+      </div>
+      <div class="status"><span id="status">idle</span><i id="statusDot"></i></div>
+    </header>
+
+    <main>
+      <section id="pills"></section>
+      <aside id="panel">
+        <div id="presetName" class="box">init</div>
+        <input id="presetEdit" class="box" type="text" maxlength="24" hidden>
+        <div class="nav">
+          <button id="prev" class="box" aria-label="previous preset"><svg viewBox="0 0 20 20"><path d="M12 5 L7 10 L12 15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+          <button id="save" class="box" aria-label="save preset"><svg viewBox="0 0 20 20"><rect x="5" y="5" width="10" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="7.5" y="5" width="5" height="3.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg></button>
+          <button id="next" class="box" aria-label="next preset"><svg viewBox="0 0 20 20"><path d="M8 5 L13 10 L8 15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        </div>
+        <div id="sliders"></div>
+        <div class="hint">Drag a pill to move the puck. Chrome fades when you let go. Double tap to reset.</div>
+      </aside>
+    </main>
+  </div>
+</div>
+<script src="product/slots.js"></script>
+<script src="ui/icons.js"></script>
+<script src="ui/demo.js"></script>
+<script src="ui/app.js"></script>
+</body>
+</html>
