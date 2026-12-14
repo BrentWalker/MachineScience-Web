@@ -13,7 +13,7 @@
 //
 // sidechain = { left, right } Float32Arrays, or { left: null } when no key.
 //
-// Status: Crusher and Tape are built. Ducker and Vinyl are still PassThroughStage.
+// Status: Crusher, Tape and Vinyl are built. Ducker is still PassThroughStage.
 
 (function (root) {
   'use strict';
@@ -211,6 +211,12 @@
       this.b0 = (1 - c) / 2 / a0; this.b1 = (1 - c) / a0; this.b2 = this.b0;
       this.a1 = -2 * c / a0; this.a2 = (1 - al) / a0;
     }
+    setHighPass(fs, f, q) {
+      const w = 2 * Math.PI * Math.min(f, 0.49 * fs) / fs, c = Math.cos(w), al = Math.sin(w) / (2 * q);
+      const a0 = 1 + al;
+      this.b0 = (1 + c) / 2 / a0; this.b1 = -(1 + c) / a0; this.b2 = this.b0;
+      this.a1 = -2 * c / a0; this.a2 = (1 - al) / a0;
+    }
     setPeak(fs, f, q, db) {
       const A = Math.pow(10, db / 40), w = 2 * Math.PI * f / fs, c = Math.cos(w), al = Math.sin(w) / (2 * q);
       const a0 = 1 + al / A;
@@ -396,9 +402,156 @@
     }
   }
 
+  // ---------------------------------------------------------------------
+  // VinylStage  (slot 3)  ->  src/product/dsp/VinylStage.h/.cpp
+  //
+  // X = wear. The playback band narrows (low cut rises, high cut falls),
+  //     the stereo image folds toward mono, and a little groove distortion
+//     creeps in.
+  // Y = surface noise. Crackle, the odd pop, and surface hiss, generated
+  //     here and added before the wear filters so worn records sound worn
+  //     all the way through.
+  // At x = 0, y = 0 the stage is a bit-exact bypass. No latency.
+  //
+  // Modes (switching morphs the settings over ~60 ms, no clicks):
+  //   0  vinyl 1  "LP"   33 rpm album. Gentle band limit, soft crackle.
+  //   1  vinyl 2  "45"   7 inch single. Thinner, crisper crackle, more pops.
+  //   2  vinyl 3  "78"   shellac. Narrow mid band, folds to mono, loud
+  //                       surface roar and dense crackle.
+  const VINYL_MODES = [
+    //  hpHz  lpHz   mono  grit  crackle/s pops/s  hissDb
+    [   50,   8500, 0.35, 0.15,   35,      0.4,    -54 ],
+    [   90,   8000, 0.55, 0.25,   60,      1.0,    -48 ],
+    [  220,   4500, 1.00, 0.40,  110,      2.0,    -36 ]
+  ];
+
+  class VinylStage extends SlotStage {
+    constructor() {
+      super();
+      this.sr = 44100;
+      this.x = 0; this.y = 0; this.cx = 0; this.cy = 0;
+      this.mode = 0;
+      this.m = VINYL_MODES[0].slice();
+      this.hp1 = new Biquad(); this.hp2 = new Biquad();
+      this.lp1 = new Biquad(); this.lp2 = new Biquad();
+      this.prepare(44100, 128);
+    }
+
+    prepare(sampleRate, maxBlockSize) {
+      this.sr = sampleRate;
+      this.crackleDecay = Math.exp(-1 / (0.00015 * sampleRate));
+      this.popDecay = Math.exp(-1 / (0.0015 * sampleRate));
+      this.reset();
+    }
+
+    reset() {
+      this.rng = 0x13579bd;
+      this.cL = this.cR = 0;          // crackle impulse state
+      this.chpL = this.chpR = 0;      // crackle high pass memory
+      this.pop = 0; this.popLp = 0;   // pop state (mono, it is the groove)
+      this.hissLpL = this.hissLpR = 0;
+      this.hp1.reset(); this.hp2.reset(); this.lp1.reset(); this.lp2.reset();
+      this.cx = this.x; this.cy = this.y;
+    }
+
+    setPosition(x, y) { this.x = x; this.y = y; }
+    setMode(mode) { this.mode = mode; }
+
+    rand() {
+      let r = this.rng;
+      r ^= r << 13; r ^= r >>> 17; r ^= r << 5;
+      this.rng = r >>> 0;
+      return this.rng / 4294967296;
+    }
+
+    process(left, right, n, sidechain) {
+      const sr = this.sr, m = this.m, target = VINYL_MODES[this.mode];
+      const k = 1 - Math.exp(-n / (0.060 * sr));
+      for (let j = 0; j < m.length; j++) {
+        m[j] += (target[j] - m[j]) * k;
+        if (Math.abs(target[j] - m[j]) < 1e-9 * (1 + Math.abs(target[j]))) m[j] = target[j];
+      }
+      const [hpHz, lpHz, monoAmt, grit, crackleRate, popRate, hissDb] = m;
+
+      const x0 = this.cx, x1 = this.x, y0 = this.cy, y1 = this.y;
+      const wearOn = x0 > 1e-6 || x1 > 1e-6;
+      const noiseOn = y0 > 1e-6 || y1 > 1e-6;
+      if (!wearOn && !noiseOn) {
+        this.cx = x1; this.cy = y1;
+        return;
+      }
+
+      if (wearOn) {
+        // Log glide from full band to the mode's band. 4th order each side.
+        const w = Math.pow(x1, 0.8);
+        const hp = 20 * Math.pow(hpHz / 20, w);
+        const lp = 20000 * Math.pow(lpHz / 20000, w);
+        this.hp1.setHighPass(sr, hp, 0.541); this.hp2.setHighPass(sr, hp, 1.307);
+        this.lp1.setLowPass(sr, lp, 0.541); this.lp2.setLowPass(sr, lp, 1.307);
+      }
+
+      const hissGain = Math.pow(10, hissDb / 20);
+      const hissLpK = 1 - Math.exp(-2 * Math.PI * 6000 / sr);
+      const chpK = Math.exp(-2 * Math.PI * 800 / sr);
+      const popLpK = 1 - Math.exp(-2 * Math.PI * 1200 / sr);
+
+      for (let i = 0; i < n; i++) {
+        const t = (i + 1) / n;
+        const x = x0 + (x1 - x0) * t;
+        const y = y0 + (y1 - y0) * t;
+        let l = left[i], r = right ? right[i] : l;
+
+        if (y > 0) {
+          // Crackle: random impulses, mostly tiny, randomly panned.
+          if (this.rand() < crackleRate * y / sr) {
+            const a = 0.25 * Math.pow(this.rand(), 3) * (this.rand() < 0.5 ? -1 : 1);
+            const pan = this.rand();
+            this.cL += a * (1 - pan); this.cR += a * pan;
+          }
+          // Pops: rare, bigger, darker.
+          if (this.rand() < popRate * y / sr) {
+            this.pop += (0.08 + 0.14 * this.rand()) * (this.rand() < 0.5 ? -1 : 1);
+          }
+          // Crackle is high passed so it ticks instead of thumping.
+          this.chpL += (this.cL - this.chpL) * (1 - chpK);
+          this.chpR += (this.cR - this.chpR) * (1 - chpK);
+          const cl = this.cL - this.chpL, cr = this.cR - this.chpR;
+          this.cL *= this.crackleDecay; this.cR *= this.crackleDecay;
+          this.popLp += (this.pop - this.popLp) * popLpK;
+          this.pop *= this.popDecay;
+          // Surface hiss: white noise softened at 6 kHz.
+          this.hissLpL += ((this.rand() * 2 - 1) - this.hissLpL) * hissLpK;
+          this.hissLpR += ((this.rand() * 2 - 1) - this.hissLpR) * hissLpK;
+          const hg = hissGain * y;
+          l += y * cl + this.popLp + hg * this.hissLpL;
+          r += y * cr + this.popLp + hg * this.hissLpR;
+        }
+
+        if (wearOn) {
+          // Stereo image folds toward mono with wear (fully mono on 78s).
+          const mono = monoAmt * x;
+          const mid = 0.5 * (l + r), side = 0.5 * (l - r) * (1 - mono);
+          l = mid + side; r = mid - side;
+          // Groove distortion: a touch of soft clipping, blended.
+          const g = grit * x;
+          l += g * (Math.tanh(1.5 * l) / 1.5 - l);
+          r += g * (Math.tanh(1.5 * r) / 1.5 - r);
+          l = this.lp2.tickL(this.lp1.tickL(this.hp2.tickL(this.hp1.tickL(l))));
+          r = this.lp2.tickR(this.lp1.tickR(this.hp2.tickR(this.hp1.tickR(r))));
+        }
+
+        left[i] = Number.isFinite(l) ? l : 0;
+        if (right) right[i] = Number.isFinite(r) ? r : 0;
+      }
+      this.cx = x1; this.cy = y1;
+      if (!wearOn) { this.hp1.reset(); this.hp2.reset(); this.lp1.reset(); this.lp2.reset(); }
+    }
+  }
+
   // ProductSlots.cpp createStage()
   function createStage(index) {
     if (index === 1) return new TapeStage();
+    if (index === 2) return new VinylStage();
     if (index === 3) return new CrusherStage();
     return new PassThroughStage();
   }
@@ -408,6 +561,7 @@
     PassThroughStage: PassThroughStage,
     CrusherStage: CrusherStage,
     TapeStage: TapeStage,
+    VinylStage: VinylStage,
     createStage: createStage
   };
 })(globalThis);
