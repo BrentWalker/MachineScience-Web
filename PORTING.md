@@ -25,11 +25,15 @@ so the port is the **product layer only**.
 - Worklet blocks are 128 frames. The block-rate smoother coefficient is scaled so smoothing time per second matches a 512-frame JUCE block.
 - Input and output trims use the shipped range, -60 to +12 dB with the unity detent at 0 dB (not the stale -36 to +12 in the PDF).
 
+## Shared helpers
+
+`Biquad` (RBJ, TDF II) and `hermiteRead` (4 point Hermite delay read) in `product/stages.js` are small enough to become one header in `src/product/dsp/`.
+
 ## Status
 
 | Slot | Stage | State |
 |---|---|---|
 | 1 Ducker | `PassThroughStage` | not started |
-| 2 Tape | `PassThroughStage` | not started |
+| 2 Tape | `TapeStage` | built in web, ready to port. Reports 10 ms latency (fixed delay line center). |
 | 3 Vinyl | `PassThroughStage` | not started |
 | 4 Crusher | `CrusherStage` | built in web, ready to port (see comments in `product/stages.js`) |
