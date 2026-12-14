@@ -32,4 +32,4 @@ so the port is the **product layer only**.
 | 1 Ducker | `PassThroughStage` | not started |
 | 2 Tape | `PassThroughStage` | not started |
 | 3 Vinyl | `PassThroughStage` | not started |
-| 4 Crusher | `PassThroughStage` | not started |
+| 4 Crusher | `CrusherStage` | built in web, ready to port (see comments in `product/stages.js`) |
