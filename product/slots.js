@@ -44,7 +44,7 @@
       bipolarX: false, bipolarY: false,
       modeNames: ['ducker 1', 'ducker 2', 'ducker 3'], defaultMode: 0,
       formatX: fmtMs, formatY: fmtDb,
-      colour: '#DC7B78'
+      colour: '#825B44'
     },
     {
       key: 'tape', name: 'Tape', title: 'Tape',
@@ -53,7 +53,7 @@
       bipolarX: false, bipolarY: false,
       modeNames: ['tape 1', 'tape 2', 'tape 3'], defaultMode: 0,
       formatX: pct, formatY: pct,
-      colour: '#7C5D48'
+      colour: '#A27453'
     },
     {
       key: 'vinyl', name: 'Vinyl', title: 'Vinyl',
@@ -62,7 +62,7 @@
       bipolarX: false, bipolarY: false,
       modeNames: ['vinyl 1', 'vinyl 2', 'vinyl 3'], defaultMode: 0,
       formatX: pct, formatY: pct,
-      colour: '#ADCFDE'
+      colour: '#E77172'
     },
     {
       key: 'crusher', name: 'Crusher', title: 'Crusher',
@@ -71,13 +71,15 @@
       bipolarX: false, bipolarY: false,
       modeNames: ['crusher 1', 'crusher 2', 'crusher 3'], defaultMode: 0,
       formatX: fmtHz, formatY: fmtBits,
-      colour: '#7EB3D2'
+      colour: '#F29C93'
     }
   ];
 
   root.MSProduct = {
     name: 'Machine Science',
     subtitle: 'machine room bus',
+    version: 'web 0.5',
+    presets: [{ name: 'init', slots: null }],
     // ProductConfig.h
     SlotsReorderable: false,
     HasSidechain: true,

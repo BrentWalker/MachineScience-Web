@@ -5,237 +5,233 @@
 (function () {
   'use strict';
 
-  const P = window.MSProduct;
-  const SLOTS = P.slots;
+  const P = window.MSProduct, SLOTS = P.slots;
+  const $ = id => document.getElementById(id);
+  const clamp = v => Math.min(1, Math.max(0, v));
+  const copy = o => JSON.parse(JSON.stringify(o));
 
   // ---------- State (mirrors ParameterID + slot params) ----------
   const GAIN_MIN = -60, GAIN_MAX = 12;
   function initState() {
     return {
       inputGain: 0, tone: 0, stereo: 100, dryWetMix: 100, limiterHardness: 0, outputGain: 0,
-      slots: SLOTS.map(d => ({ x: d.defaultX, y: d.defaultY, xOn: 1, yOn: 1, mode: d.defaultMode }))
+      slots: SLOTS.map(d => ({ x: d.defaultX, y: d.defaultY, xOn: 1, yOn: 1, mode: d.defaultMode, aux: d.aux ? d.aux.def : 0 }))
     };
   }
   let state = initState();
 
   // ---------- Audio ----------
-  let ctx = null, node = null, playing = false, source = 'beat', keyOn = true;
-  let demo = null, fileBuffer = null, fourOnFloor = null, micStream = null;
-  let srcNodes = [];
+  let ctx = null, ready = null, node = null, post = null, playing = false, source = 'beat';
+  let keyOn = true, demo = {}, fileBuffer = null, micStream = null, srcNodes = [];
+  const meters = { inPeak: 0, outPeak: 0, keyPeak: 0 };
+  window.MSMeters = meters;
 
-  async function ensureAudio() {
-    if (ctx) return;
+  function ensureAudio() { return ready || (ready = setupAudio()); }
+  async function setupAudio() {
     ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
-    const v = '?v=' + (window.MS_BUILD || '1');
-    await ctx.audioWorklet.addModule('product/slots.js' + v);
-    await ctx.audioWorklet.addModule('product/stages.js' + v);
-    await ctx.audioWorklet.addModule('engine/engine-worklet.js' + v);
+    goFullscreen();
+    ctx.resume();                      // must happen inside the tap on iOS
+    for (const f of ['product/slots.js', 'product/stages.js', 'engine/engine-worklet.js']) {
+      await ctx.audioWorklet.addModule(f + '?v=' + window.MS_BUILD);
+    }
     node = new AudioWorkletNode(ctx, 'machine-science', {
       numberOfInputs: 2, numberOfOutputs: 1, outputChannelCount: [2],
       channelCount: 2, channelCountMode: 'explicit', channelInterpretation: 'speakers'
     });
+    node.port.onmessage = e => { if (e.data.type === 'meter') Object.assign(meters, e.data); };
+    post = m => node.port.postMessage(m);
     node.connect(ctx.destination);
-    node.port.onmessage = onMeter;
     pushState();
-    demo = await window.MSDemo.render(ctx.sampleRate);
-    fourOnFloor = await window.MSDemo.renderFourOnFloor(ctx.sampleRate);
   }
+  const send = (id, value) => { if (post) post({ type: 'param', id: id, value: value }); };
+  const sendSlot = (s, key, value) => { if (post) post({ type: 'slot', slot: s, key: key, value: value }); };
+  const pushState = () => { if (post) post({ type: 'state', state: copy(state) }); };
 
-  function send(id, value) { if (node) node.port.postMessage({ type: 'param', id: id, value: value }); }
-  function sendSlot(s, key, value) { if (node) node.port.postMessage({ type: 'slot', slot: s, key: key, value: value }); }
-  function pushState() { if (node) node.port.postMessage({ type: 'state', state: JSON.parse(JSON.stringify(state)) }); }
-
+  // Only the source stops. The engine keeps running, so tails ring out.
   function stopSources() {
-    srcNodes.forEach(n => { try { n.stop ? n.stop() : null; } catch (e) {} try { n.disconnect(); } catch (e) {} });
+    srcNodes.forEach(n => { try { if (n.stop) n.stop(); } catch (e) {} n.disconnect(); });
     srcNodes = [];
   }
-
-  function loopSource(buffer, input, when) {
-    const s = ctx.createBufferSource();
-    s.buffer = buffer; s.loop = true;
-    s.connect(node, 0, input);
-    s.start(when);
-    srcNodes.push(s);
-    return s;
+  function micOff() {
+    if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
   }
-
-  async function startPlayback() {
-    await ensureAudio();
+  // input 0 is the signal, input 1 the Ducker's sidechain key.
+  function loop(buffer, input, when) {
+    const n = ctx.createBufferSource();
+    n.buffer = buffer; n.loop = true; n.connect(node, 0, input); n.start(when);
+    srcNodes.push(n);
+  }
+  async function fourOnFloor() {
+    return demo.four || (demo.four = await window.MSDemo.renderFourOnFloor(ctx.sampleRate));
+  }
+  async function start() {
+    try { await ensureAudio(); } catch (e) { status('audio is blocked here'); return false; }
     if (ctx.state !== 'running') await ctx.resume();
     stopSources();
-    const t = ctx.currentTime + 0.05;
-    if (source === 'beat') {
-      loopSource(demo.mix, 0, t);
-      if (keyOn) loopSource(demo.key, 1, t);
-    } else if (source === 'file') {
-      if (!fileBuffer) { pickFile(); return false; }
-      loopSource(fileBuffer, 0, t);
-      if (keyOn) loopSource(fourOnFloor, 1, t);
-    } else if (source === 'mic') {
+    if (source !== 'mic') micOff();
+    if (source === 'mic') {
       try {
-        if (!micStream) micStream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
-      } catch (e) { setStatus('no mic'); return false; }
+        micStream = micStream || await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+      } catch (e) { status('no mic access'); return false; }
       const m = ctx.createMediaStreamSource(micStream);
-      m.connect(node, 0, 0);
-      srcNodes.push(m);
-      if (keyOn) loopSource(fourOnFloor, 1, t);
+      m.connect(node, 0, 0); srcNodes.push(m);
+      if (keyOn) loop(await fourOnFloor(), 1, ctx.currentTime);
+      status('use headphones with the mic');
+      return true;
     }
+    if (source === 'file' && !fileBuffer) { $('fileInput').click(); return false; }
+    const t = ctx.currentTime + 0.05;
+    if (source === 'file') {
+      loop(fileBuffer, 0, t);
+      if (keyOn) loop(await fourOnFloor(), 1, t);
+    } else {
+      demo.beat = demo.beat || await window.MSDemo.render(ctx.sampleRate);
+      loop(demo.beat.mix, 0, t);
+      if (keyOn) loop(demo.beat.key, 1, t);
+    }
+    status('');
     return true;
   }
-
-  async function togglePlay() {
-    if (playing) {
-      stopSources(); playing = false;
-    } else {
-      playing = await startPlayback();
-    }
-    document.getElementById('play').classList.toggle('playing', playing);
-    setStatus(playing ? 'running' : 'idle');
+  function showPlaying(on) {
+    playing = on;
+    $('play').classList.toggle('playing', on);
+    $('play').setAttribute('aria-label', on ? 'stop' : 'play');
   }
-
-  function setStatus(t) {
-    document.getElementById('status').textContent = t;
-    document.getElementById('statusDot').classList.toggle('live', t === 'running');
-  }
-
-  function pickFile() { document.getElementById('fileInput').click(); }
-
-  document.getElementById('fileInput').addEventListener('change', async (e) => {
-    const f = e.target.files[0];
-    if (!f) return;
-    await ensureAudio();
-    try {
-      fileBuffer = await ctx.decodeAudioData(await f.arrayBuffer());
-    } catch (err) { setStatus('bad file'); return; }
-    selectSource('file');
-    if (playing) await startPlayback(); else await togglePlay();
-  });
-
+  function status(t) { $('status').textContent = t; if (t && $('app').classList.contains('wide')) flash(t); }
   function selectSource(s) {
     source = s;
     document.querySelectorAll('#source button').forEach(b => b.classList.toggle('on', b.dataset.src === s));
   }
-
-  document.getElementById('play').addEventListener('click', togglePlay);
+  $('play').addEventListener('click', async () => {
+    if (playing) { stopSources(); micOff(); showPlaying(false); status(''); }
+    else showPlaying(await start());
+  });
   document.querySelectorAll('#source button').forEach(b => b.addEventListener('click', async () => {
     const s = b.dataset.src;
-    if (s === 'file' && (!fileBuffer || source === 'file')) { selectSource('file'); pickFile(); return; }
+    if (s === 'file') { $('fileInput').click(); return; }
     selectSource(s);
-    if (playing) playing = await startPlayback();
+    if (playing) showPlaying(await start());
   }));
-  document.getElementById('keyBtn').addEventListener('click', async (e) => {
+  $('keyBtn').addEventListener('click', async () => {
     keyOn = !keyOn;
-    e.currentTarget.classList.toggle('on', keyOn);
-    if (playing) playing = await startPlayback();
+    $('keyBtn').classList.toggle('on', keyOn);
+    $('keyBtn').setAttribute('aria-pressed', keyOn);
+    if (playing) showPlaying(await start());
+  });
+  $('fileInput').addEventListener('change', async e => {
+    const f = e.target.files[0];
+    e.target.value = '';
+    if (!f) return;
+    status('loading');
+    try {
+      await ensureAudio();
+      fileBuffer = await ctx.decodeAudioData(await f.arrayBuffer());
+    } catch (err) { status('that file did not load'); return; }
+    selectSource('file');
+    showPlaying(await start());
+    if (playing) status(f.name.length > 40 ? f.name.slice(0, 38) + '...' : f.name);
   });
 
-  // Meter data arrives ~30 Hz. Kept for the icon animations to come.
-  const meters = { inPeak: 0, outPeak: 0, keyPeak: 0 };
-  function onMeter(e) { if (e.data.type === 'meter') Object.assign(meters, e.data); }
-  window.MSMeters = meters;
+  // ---------- Panel ----------
+  const panel = $('panel');
+  const BOX = 178, BX = 12, BY = 146;
 
-  // ---------- Pills ----------
-  const pillsEl = document.getElementById('pills');
-  const pills = [];
-
-  function gridSvg() {
-    return '<svg class="grid" viewBox="0 0 150 150" preserveAspectRatio="none">' +
-      '<line x1="75" y1="0" x2="75" y2="150" stroke="rgba(255,255,255,0.28)" stroke-width="1"/>' +
-      '<line x1="0" y1="75" x2="150" y2="75" stroke="rgba(255,255,255,0.28)" stroke-width="1"/>' +
-      '<line x1="37.5" y1="0" x2="37.5" y2="150" stroke="rgba(255,255,255,0.1)"/>' +
-      '<line x1="112.5" y1="0" x2="112.5" y2="150" stroke="rgba(255,255,255,0.1)"/>' +
-      '<line x1="0" y1="37.5" x2="150" y2="37.5" stroke="rgba(255,255,255,0.1)"/>' +
-      '<line x1="0" y1="112.5" x2="150" y2="112.5" stroke="rgba(255,255,255,0.1)"/></svg>';
+  // Pointer position inside an element as 0..1 across and down. On a phone
+  // held upright the whole app is turned 90 degrees, so the axes swap.
+  let turned = false;
+  function within(e, el) {
+    const r = el.getBoundingClientRect();
+    return turned
+      ? { u: (e.clientY - r.top) / r.height, v: (r.right - e.clientX) / r.width }
+      : { u: (e.clientX - r.left) / r.width, v: (e.clientY - r.top) / r.height };
   }
 
-  SLOTS.forEach((def, s) => {
+  const pills = SLOTS.map((def, s) => {
     const el = document.createElement('div');
     el.className = 'pill';
-    el.style.setProperty('--c', def.colour);
-    const glyphs = window.MSIcons.modeGlyphs[def.key];
-    el.innerHTML =
-      '<div class="modeswitch">' + glyphs.map((g, m) =>
-        '<button data-m="' + m + '" aria-label="' + def.modeNames[m] + '"><svg viewBox="0 0 28 14">' + g + '</svg></button>').join('') + '</div>' +
-      '<div class="chrome readout"><div><b>X</b><span class="rx"></span></div><div><b>Y</b><span class="ry"></span></div></div>' +
-      '<div class="xybox"><div class="chrome frame"></div><div class="chrome">' + gridSvg() +
-      '<div class="ttl">' + def.title + '</div><div class="ax x">' + def.xAxisName + '</div><div class="ax y">' + def.yAxisName + '</div></div>' +
-      '<div class="puck"></div></div>' +
-      '<div class="iconwrap">' + window.MSIcons.apparatus[def.key](def.colour) + '</div>';
-    pillsEl.appendChild(el);
+    el.style.background = def.colour;
+    el.innerHTML = '<div class="ro"><div class="rx"></div><div class="ry"></div></div>' +
+      '<div class="sw">' + window.MSIcons.glyphs[def.key].map((g, m) =>
+        '<button data-m="' + m + '" aria-label="' + def.modeNames[m] + '"><svg viewBox="0 0 16 16">' + g + '</svg></button>').join('') + '</div>' +
+      (def.aux ? '<div class="aux"><i></i><b></b><u></u></div>' : '') +
+      '<div class="xy"><div class="gx"></div><div class="gy"></div><span class="ttl">' + def.title + '</span><span class="axx">' +
+      def.xAxisName + '</span><span class="axy">' + def.yAxisName + '</span></div><div class="puck"></div>' +
+      '<svg class="ico" viewBox="0 0 140 170">' + window.MSIcons.apparatus[def.key].svg(def.colour) + '</svg>';
+    panel.appendChild(el);
+    const q = c => el.querySelector(c);
+    const p = { el: el, puck: q('.puck'), rx: q('.rx'), ry: q('.ry'), gx: q('.gx'), gy: q('.gy'), xy: q('.xy'), ico: q('.ico'),
+      aux: q('.aux'), modes: Array.from(el.querySelectorAll('.sw button')), timer: null, mem: {} };
 
-    const p = {
-      el: el, box: el.querySelector('.xybox'), puck: el.querySelector('.puck'),
-      rx: el.querySelector('.rx'), ry: el.querySelector('.ry'),
-      modes: Array.from(el.querySelectorAll('.modeswitch button')), fadeTimer: null
+    let drag = false, lastTap = 0;
+    const move = e => {
+      const q = within(e, p.xy);
+      setPad(s, clamp(q.u), clamp(1 - q.v));
     };
-    pills.push(p);
-
-    // Drag anywhere on the pill moves the puck (relative to the box).
-    let dragging = false, lastTap = 0;
-    function setFromEvent(e) {
-      const r = p.box.getBoundingClientRect();
-      const x = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
-      const y = Math.min(1, Math.max(0, 1 - (e.clientY - r.top) / r.height));
-      setPad(s, x, y);
-    }
-    el.addEventListener('pointerdown', (e) => {
-      if (e.target.closest('.modeswitch')) return;
+    el.addEventListener('pointerdown', e => {
+      if (e.target.closest('.sw, .aux')) return;
+      wake(s);
       const now = performance.now();
-      if (now - lastTap < 300) { setPad(s, def.defaultX, def.defaultY); lastTap = 0; activate(s); return; }
-      lastTap = now;
-      dragging = true;
-      el.setPointerCapture(e.pointerId);
-      activate(s);
-      setFromEvent(e);
+      if (now - lastTap < 300) { lastTap = 0; setPad(s, def.defaultX, def.defaultY); return; }
+      lastTap = now; drag = true;
+      el.setPointerCapture(e.pointerId); el.classList.add('drag');
+      move(e);
     });
-    el.addEventListener('pointermove', (e) => { if (dragging) setFromEvent(e); });
-    const end = () => { if (!dragging) return; dragging = false; release(s); };
+    el.addEventListener('pointermove', e => { if (drag) move(e); });
+    const end = () => { drag = false; el.classList.remove('drag'); rest(s); };
     el.addEventListener('pointerup', end);
     el.addEventListener('pointercancel', end);
-    el.addEventListener('pointerleave', () => { if (!dragging) release(s); });
-    el.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse') activate(s); });
+    el.addEventListener('pointerenter', e => { if (e.pointerType === 'mouse') wake(s); });
+    el.addEventListener('pointerleave', () => { if (!drag) rest(s); });
 
-    p.modes.forEach(b => b.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const m = +b.dataset.m;
-      if (state.slots[s].mode === m) return;
-      state.slots[s].mode = m;
-      sendSlot(s, 'mode', m);
-      renderPill(s);
-      flashPreset(def.modeNames[m]);
-      activate(s); release(s);
+    p.modes.forEach((b, m) => b.addEventListener('click', () => {
+      state.slots[s].mode = m; sendSlot(s, 'mode', m);
+      renderPill(s); flash(def.modeNames[m]); wake(s); rest(s);
     }));
-    el.querySelector('.modeswitch').addEventListener('pointerdown', () => activate(s));
+    if (p.aux) slider(p.aux, 10, v => { setAux(s, v); wake(s); }, () => setAux(s, def.aux.def), () => rest(s));
+    return p;
   });
 
-  function activate(s) {
-    const p = pills[s];
-    clearTimeout(p.fadeTimer);
-    p.el.classList.add('active');
-  }
-  function release(s) {
-    const p = pills[s];
-    clearTimeout(p.fadeTimer);
-    p.fadeTimer = setTimeout(() => p.el.classList.remove('active'), 350);
+  // Shared drag behaviour. inset is unscaled px between the hit area and
+  // the ends of the track.
+  function slider(el, inset, set, reset, done) {
+    let drag = false, lastTap = 0;
+    const move = e => {
+      const i = inset / el.offsetWidth;
+      set(clamp((within(e, el).u - i) / (1 - 2 * i)));
+    };
+    el.addEventListener('pointerdown', e => {
+      const now = performance.now();
+      if (now - lastTap < 300) { lastTap = 0; reset(); return; }
+      lastTap = now; drag = true; el.setPointerCapture(e.pointerId); move(e);
+    });
+    el.addEventListener('pointermove', e => { if (drag) move(e); });
+    const end = () => { drag = false; if (done) done(); };
+    el.addEventListener('pointerup', end); el.addEventListener('pointercancel', end);
   }
 
+  function wake(s) { clearTimeout(pills[s].timer); pills[s].el.classList.add('act'); }
+  function rest(s) { clearTimeout(pills[s].timer); pills[s].timer = setTimeout(() => pills[s].el.classList.remove('act'), 600); }
   function setPad(s, x, y) {
     state.slots[s].x = x; state.slots[s].y = y;
-    sendSlot(s, 'x', x); sendSlot(s, 'y', y);
-    renderPill(s);
+    sendSlot(s, 'x', x); sendSlot(s, 'y', y); renderPill(s);
   }
-
+  function setAux(s, v) {
+    state.slots[s].aux = v; sendSlot(s, 'aux', v); renderPill(s);
+    flash(SLOTS[s].aux.name + ' ' + SLOTS[s].aux.format(v));
+  }
   function renderPill(s) {
-    const def = SLOTS[s], sp = state.slots[s], p = pills[s];
-    p.puck.style.left = (sp.x * 100) + '%';
-    p.puck.style.top = ((1 - sp.y) * 100) + '%';
-    p.rx.textContent = def.formatX(sp.x);
-    p.ry.textContent = def.formatY(sp.y);
-    p.modes.forEach((b, m) => b.classList.toggle('on', m === sp.mode));
+    const d = SLOTS[s], v = state.slots[s], p = pills[s], px = v.x * BOX, py = (1 - v.y) * BOX;
+    p.puck.style.left = (BX + px) + 'px'; p.puck.style.top = (BY + py) + 'px';
+    p.gx.style.top = py + 'px'; p.gy.style.left = px + 'px';
+    p.rx.textContent = 'X ' + d.formatX(v.x); p.ry.textContent = 'Y ' + d.formatY(v.y);
+    p.modes.forEach((b, m) => b.classList.toggle('on', m === v.mode));
+    if (p.aux) {
+      p.aux.querySelector('b').style.width = (v.aux * 102) + 'px';
+      p.aux.querySelector('u').style.left = (10 + v.aux * 102) + 'px';
+    }
   }
 
-  // ---------- Panel sliders (PluginGUI rows) ----------
+  // ---------- Compounds sliders ----------
   const lerp = (a, b, t) => a + (b - a) * t;
   const gainUnity = (0 - GAIN_MIN) / (GAIN_MAX - GAIN_MIN);
   const gainText = v => (v >= -0.005 ? '+' : '-') + Math.abs(v).toFixed(1) + ' dB';
@@ -282,123 +278,160 @@
     { id: 'outputGain', label: 'output', min: GAIN_MIN, max: GAIN_MAX, def: 0, detent: gainUnity, glyph: 'level', fmt: gainText, step: 0.1 }
   ];
 
-  const slidersEl = document.getElementById('sliders');
-  rows.forEach(row => {
-    const el = document.createElement('div');
-    el.className = 'srow';
-    el.innerHTML = '<svg class="glyph" viewBox="0 0 22 16"></svg><div class="track"></div>' +
-      (row.detent !== undefined ? '<div class="detent" style="left:' + (row.detent * 100) + '%"></div>' : '') +
-      '<div class="thumb"></div><div class="lbl">' + row.label + '</div><div class="val"></div>';
-    slidersEl.appendChild(el);
-    row.el = el; row.glyphEl = el.querySelector('.glyph'); row.thumb = el.querySelector('.thumb'); row.valEl = el.querySelector('.val');
+  const col = document.createElement('div');
+  col.id = 'col';
+  panel.appendChild(col);
+  col.insertAdjacentHTML('beforeend',
+    '<button class="btn" id="name">init</button><input class="btn" id="edit" type="text" maxlength="24" aria-label="preset name" hidden>' +
+    '<button class="btn" id="prev" aria-label="previous preset"><svg viewBox="0 0 18 18"><path d="M11 4L6 9L11 14"/></svg></button>' +
+    '<button class="btn" id="save">save</button>' +
+    '<button class="btn" id="next" aria-label="next preset"><svg viewBox="0 0 18 18"><path d="M7 4L12 9L7 14"/></svg></button>' +
+    '<div class="title">' + P.name + '</div><div class="sub"><span>' + P.subtitle + '</span><span>' + P.version + '</span></div>');
 
-    let dragging = false, lastTap = 0;
-    function setFromEvent(e) {
-      const r = el.getBoundingClientRect();
-      let n = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
-      if (row.detent !== undefined && Math.abs(n - row.detent) < 0.018) n = row.detent;
-      let v = row.min + n * (row.max - row.min);
-      v = Math.round(v / row.step) * row.step;
-      if (row.detent !== undefined && n === row.detent) v = row.def;
-      setRow(row, v);
-    }
-    el.addEventListener('pointerdown', (e) => {
-      const now = performance.now();
-      if (now - lastTap < 300) { setRow(row, row.def); lastTap = 0; return; }
-      lastTap = now;
-      dragging = true; el.setPointerCapture(e.pointerId); setFromEvent(e);
-    });
-    el.addEventListener('pointermove', (e) => { if (dragging) setFromEvent(e); });
-    el.addEventListener('pointerup', () => { dragging = false; });
-    el.addEventListener('pointercancel', () => { dragging = false; });
+  rows.forEach((row, i) => {
+    const el = row.el = document.createElement('div');
+    el.className = 'sl'; el.style.top = (128 + i * 67) + 'px';
+    el.innerHTML = '<svg class="g" viewBox="-4 -1 30 18"></svg><div class="tr"></div>' +
+      (row.detent !== undefined ? '<div class="ce" style="left:' + (row.detent * 100) + '%"></div>' : '') +
+      '<div class="fi"></div><div class="th"></div><span class="lb">' + row.label + '</span><span class="vl"></span>';
+    col.appendChild(el);
+    slider(el, 0, n => {
+      if (row.detent !== undefined && Math.abs(n - row.detent) < 0.02) return setRow(row, row.def);
+      setRow(row, Math.round((row.min + n * (row.max - row.min)) / row.step) * row.step);
+    }, () => setRow(row, row.def));
   });
-
-  function setRow(row, v) {
-    state[row.id] = v;
-    send(row.id, v);
-    renderRow(row);
-  }
+  function setRow(row, v) { state[row.id] = v; send(row.id, v); renderRow(row); }
   function renderRow(row) {
-    const v = state[row.id];
-    const n = (v - row.min) / (row.max - row.min);
-    row.thumb.style.left = (n * 100) + '%';
-    row.glyphEl.style.left = (n * 100) + '%';
-    row.glyphEl.innerHTML = glyphDraw[row.glyph](n);
-    row.valEl.textContent = row.fmt(v);
+    const v = state[row.id], n = (v - row.min) / (row.max - row.min), q = c => row.el.querySelector(c);
+    const from = row.id === 'tone' || row.id === 'stereo' ? 0.5 : 0;
+    q('.th').style.left = (n * 100) + '%';
+    q('.fi').style.left = (Math.min(n, from) * 100) + '%'; q('.fi').style.width = (Math.abs(n - from) * 100) + '%';
+    q('.g').innerHTML = glyphDraw[row.glyph](n);
+    q('.vl').textContent = row.fmt(v);
   }
 
-  // ---------- Presets (PresetManager) ----------
-  const STORE_KEY = 'machinescience.presets.v1';
-  function loadUserPresets() {
-    try { return JSON.parse(localStorage.getItem(STORE_KEY)) || []; } catch (e) { return []; }
-  }
-  function saveUserPresets(list) {
-    try { localStorage.setItem(STORE_KEY, JSON.stringify(list)); } catch (e) {}
-  }
-  const factory = [{ name: 'init', state: initState() }];
-  let userPresets = loadUserPresets();
-  let presetIndex = 0;
-  function allPresets() { return factory.concat(userPresets); }
+  // ---------- Presets ----------
+  const STORE = 'machinescience.presets.v1';
+  const factory = P.presets.map(pr => {
+    const st = initState();
+    if (pr.slots) pr.slots.forEach((v, i) => Object.assign(st.slots[i], { x: v[0], y: v[1], mode: v[2] }, v[3] === null ? {} : { aux: v[3] }));
+    return { name: pr.name, state: st };
+  });
+  let user = [], index = 0, flashTimer = null;
+  try { user = JSON.parse(localStorage.getItem(STORE)) || []; } catch (e) {}
+  const all = () => factory.concat(user);
 
-  const nameEl = document.getElementById('presetName');
-  const editEl = document.getElementById('presetEdit');
-  let flashTimer = null;
-
-  function applyPreset(i) {
-    const list = allPresets();
-    presetIndex = (i + list.length) % list.length;
-    state = JSON.parse(JSON.stringify(list[presetIndex].state));
-    pushState();
-    renderAll();
-    nameEl.textContent = list[presetIndex].name;
-  }
-  function flashPreset(text) {
+  function flash(text) {
     clearTimeout(flashTimer);
-    nameEl.textContent = text;
-    nameEl.classList.add('flashing');
-    flashTimer = setTimeout(() => {
-      nameEl.classList.remove('flashing');
-      nameEl.textContent = allPresets()[presetIndex].name;
-    }, 2000);
+    $('name').textContent = text; $('name').classList.add('flash');
+    flashTimer = setTimeout(showName, 1800);
   }
-
-  document.getElementById('prev').addEventListener('click', () => applyPreset(presetIndex - 1));
-  document.getElementById('next').addEventListener('click', () => applyPreset(presetIndex + 1));
-  nameEl.addEventListener('click', () => applyPreset(presetIndex));
-  document.getElementById('save').addEventListener('click', () => {
-    nameEl.hidden = true; editEl.hidden = false;
-    editEl.value = 'user ' + (userPresets.length + 1);
-    editEl.focus(); editEl.select();
+  function showName() { clearTimeout(flashTimer); $('name').classList.remove('flash'); $('name').textContent = all()[index].name; }
+  function apply(i) {
+    const list = all();
+    index = (i + list.length) % list.length;
+    state = copy(list[index].state);
+    pushState(); renderAll(); showName();
+  }
+  $('prev').addEventListener('click', () => apply(index - 1));
+  $('next').addEventListener('click', () => apply(index + 1));
+  $('name').addEventListener('click', () => apply(index));
+  $('save').addEventListener('click', () => {
+    $('name').hidden = true; $('edit').hidden = false;
+    $('edit').value = index >= factory.length ? all()[index].name : 'user ' + (user.length + 1);
+    $('edit').focus(); $('edit').select();
   });
-  function commitSave() {
-    if (editEl.hidden) return;
-    const name = editEl.value.trim();
-    editEl.hidden = true; nameEl.hidden = false;
-    if (!name) return;
-    userPresets = userPresets.filter(p => p.name !== name);
-    userPresets.push({ name: name, state: JSON.parse(JSON.stringify(state)) });
-    saveUserPresets(userPresets);
-    presetIndex = factory.length + userPresets.length - 1;
-    nameEl.textContent = name;
+  function closeEdit(save) {
+    if ($('edit').hidden) return;
+    const name = $('edit').value.trim();
+    $('edit').hidden = true; $('name').hidden = false;
+    window.scrollTo(0, 0); fit();
+    if (!save || !name) return;
+    const at = user.findIndex(p => p.name === name), entry = { name: name, state: copy(state) };
+    if (at >= 0) user[at] = entry; else user.push(entry);
+    index = factory.length + (at >= 0 ? at : user.length - 1);
+    try { localStorage.setItem(STORE, JSON.stringify(user)); } catch (e) {}
+    showName();
   }
-  editEl.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') commitSave();
-    if (e.key === 'Escape') { editEl.hidden = true; nameEl.hidden = false; }
-  });
-  editEl.addEventListener('blur', commitSave);
+  $('edit').addEventListener('keydown', e => { if (e.key === 'Enter') closeEdit(true); if (e.key === 'Escape') closeEdit(false); });
+  $('edit').addEventListener('blur', () => closeEdit(true));
 
-  function renderAll() {
-    SLOTS.forEach((d, s) => renderPill(s));
-    rows.forEach(renderRow);
+  function renderAll() { SLOTS.forEach((d, s) => renderPill(s)); rows.forEach(renderRow); }
+
+  // ---------- Icons ----------
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    SLOTS.forEach((d, s) => {
+      const v = state.slots[s];
+      window.MSIcons.apparatus[d.key].tick(pills[s].ico, dt,
+        { x: v.x, y: v.y, aux: v.aux, mode: v.mode, colour: d.colour, playing: playing, level: meters.inPeak, key: meters.keyPeak, mem: pills[s].mem });
+    });
+    requestAnimationFrame(frame);
   }
 
-  // ---------- Fit the 1180 x 780 panel to the screen ----------
+  // ---------- Landscape only, edge to edge on phones ----------
+  // Browsers will not let a page lock an iPhone's orientation, so a touch
+  // screen held upright gets the landscape app turned on its side.
+  // "wide" is the phone layout: transport on the left, everything spread
+  // across the full width. Squarer screens keep the bar above the panel.
+  const touch = window.matchMedia('(pointer: coarse)');
+  const probe = document.createElement('div');
+  probe.id = 'insets';
+  document.body.appendChild(probe);
+
   function fit() {
-    const app = document.getElementById('app');
-    const s = Math.min(window.innerWidth / 1180, window.innerHeight / 780);
-    app.style.transform = 'scale(' + s + ')';
+    if ($('edit') && !$('edit').hidden) return;       // keyboard is up
+    const vw = window.innerWidth, vh = window.innerHeight;
+    turned = touch.matches && vh > vw;
+    const W = turned ? vh : vw, H = turned ? vw : vh;
+    const cs = getComputedStyle(probe), px = k => parseFloat(cs['padding' + k]) || 0;
+    // Screen edges as the app sees them. Turned: left = top of the phone.
+    let [l, t, rt, b] = turned ? [px('Top'), px('Right'), px('Bottom'), px('Left')] : [px('Left'), px('Top'), px('Right'), px('Bottom')];
+    // Phones report the notch gap on both sides. Only one side has it.
+    if (!turned && l > 30 && rt > 30) {
+      if (window.orientation === 90) rt = 30; else if (window.orientation === -90) l = 30;
+    }
+    l = Math.max(l, 12); rt = Math.max(rt, 12); b = Math.min(b, 8);
+    const w = W - l - rt, h = H - t - b, wide = w / h > 1.75;
+    const app = $('app'), stage = $('stage');
+    stage.style.width = W + 'px'; stage.style.height = H + 'px';
+    stage.style.transform = turned ? 'translateX(' + vw + 'px) rotate(90deg)' : 'none';
+    app.classList.toggle('wide', wide);
+    document.body.classList.toggle('wide', wide);
+
+    let scale, lw, lh, first, step, colLeft, colWidth;
+    if (wide) {
+      scale = Math.min(h / 626, w / 1230);
+      lw = w / scale; lh = 626;
+      const extra = lw - 1230;
+      colWidth = 244 + Math.min(130, extra * 0.4);
+      const gap = (lw - 76 - colWidth - 4 * 202) / 5;
+      first = 76 + gap; step = 202 + gap; colLeft = lw - colWidth;
+    } else {
+      scale = Math.min(w / 1200, (h - 16) / 721);
+      lw = 1200; lh = 721; first = 22; step = 228; colLeft = 933; colWidth = 244;
+    }
+    app.style.width = lw + 'px'; app.style.height = lh + 'px';
+    app.style.transform = 'translate(' + (l + (w - lw * scale) / 2) + 'px,' + (t + (h - lh * scale) / 2) + 'px) scale(' + scale + ')';
+    pills.forEach((p, s) => { p.el.style.left = (first + s * step) + 'px'; });
+    col.style.left = colLeft + 'px'; col.style.width = colWidth + 'px';
+    const ttl = col.querySelector('.title');
+    ttl.style.fontSize = '38px';
+    ttl.style.fontSize = Math.min(44, Math.floor(38 * colWidth / ttl.offsetWidth * 10) / 10) + 'px';
+  }
+
+  // Android can hide the browser bars and really lock the rotation. iPhone
+  // gets the same from Add to Home Screen.
+  function goFullscreen() {
+    const d = document.documentElement;
+    if (!touch.matches || !d.requestFullscreen || document.fullscreenElement) return;
+    try {
+      d.requestFullscreen({ navigationUI: 'hide' }).then(() => screen.orientation.lock('landscape')).catch(() => {});
+    } catch (e) {}
   }
   window.addEventListener('resize', fit);
-  fit();
-  renderAll();
+  window.addEventListener('orientationchange', () => { fit(); setTimeout(fit, 300); });
+  if (document.fonts) document.fonts.ready.then(fit);
+  fit(); renderAll(); requestAnimationFrame(frame);
 })();
