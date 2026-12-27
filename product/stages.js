@@ -13,7 +13,7 @@
 //
 // sidechain = { left, right } Float32Arrays, or { left: null } when no key.
 //
-// Status: Crusher, Tape and Vinyl are built. Ducker is still PassThroughStage.
+// Status: all four stages are built (Ducker, Tape, Vinyl, Crusher).
 
 (function (root) {
   'use strict';
@@ -548,8 +548,144 @@
     }
   }
 
+  // ---------------------------------------------------------------------
+  // DuckerStage  (slot 1)  ->  src/product/dsp/DuckerStage.h/.cpp
+  //
+  // Sidechain ducker. The key (sidechain input) drives a 0..1 envelope;
+  // gain = depthDb(y) * envelope, so y = 0 is an exact bypass and no key
+  // means no ducking.
+  //
+  // X = release, 20 ms .. 1 s (how long the music takes to come back).
+  // Y = depth, 0 .. -30 dB (how far the music drops on each hit).
+  //
+  // Modes (the switch glyphs draw these release shapes):
+  //   0  ducker 1  "hold"    each hit drops the music and holds it down for
+  //                          the first 35% of the release, then it eases
+  //                          back up. The deepest, most obvious pump.
+  //   1  ducker 2  "smooth"  sidechain compressor feel: the drop follows how
+  //                          loud the key is, then recovers on an
+  //                          exponential curve. Most natural.
+  //   2  ducker 3  "snap"    each hit drops the music for the first 5% of
+  //                          the release, then it snaps back fast and the
+  //                          last bit trails in. Bouncy.
+  //
+  // Hits are detected from the key with a fast peak follower and a
+  // threshold with hysteresis (arm above -24 dBFS, re-arm below -30 dBFS).
+  // The final gain runs through a 1 ms smoother so a hit never clicks, and
+  // mode changes reuse the same envelope so switching is seamless.
+  class DuckerStage extends SlotStage {
+    constructor() {
+      super();
+      this.sr = 44100;
+      this.x = 0.3; this.y = 0;
+      this.cy = 0;
+      this.mode = 0;
+      this.prepare(44100, 128);
+    }
+
+    prepare(sampleRate, maxBlockSize) {
+      this.sr = sampleRate;
+      this.followAtt = 1 - Math.exp(-1 / (0.0005 * sampleRate));
+      this.followRel = 1 - Math.exp(-1 / (0.010 * sampleRate));
+      this.smoothK = 1 - Math.exp(-1 / (0.001 * sampleRate));
+      this.compAtt = 1 - Math.exp(-1 / (0.002 * sampleRate));
+      this.reset();
+    }
+
+    reset() {
+      this.keyEnv = 0;      // peak follower on the key
+      this.armed = true;    // ready for the next hit
+      this.env = 0;         // 0..1 duck amount
+      this.phase = 1;       // 0..1 position through a triggered release
+      this.gain = 1;        // smoothed linear gain
+      this.cy = this.y;
+    }
+
+    setPosition(x, y) { this.x = x; this.y = y; }
+    setMode(mode) {
+      if (mode === this.mode) return;
+      // Carry the current duck amount into the new shape.
+      if (mode !== 1) this.phase = this.shapeInverse(mode, this.env);
+      this.mode = mode;
+    }
+
+    // Triggered release shapes: phase 0..1 -> duck amount 1..0.
+    shape(mode, p) {
+      if (p >= 1) return 0;
+      if (mode === 0) {
+        if (p < 0.35) return 1;
+        const t = (p - 0.35) / 0.65;           // ease in out back to 0
+        return 1 - t * t * (3 - 2 * t);
+      }
+      if (p < 0.05) return 1;                   // snap: brief full drop,
+      const t = 1 - (p - 0.05) / 0.95;          // then fast out, long tail
+      return t * t * t;
+    }
+    shapeInverse(mode, e) {
+      if (e <= 0) return 1;
+      if (e >= 1) return 0;
+      if (mode === 0) {
+        // Solve 1 - smoothstep(t) = e by bisection (only on mode change).
+        let lo = 0, hi = 1;
+        for (let k = 0; k < 20; k++) {
+          const mid = 0.5 * (lo + hi), v = 1 - mid * mid * (3 - 2 * mid);
+          if (v > e) lo = mid; else hi = mid;
+        }
+        return 0.35 + 0.65 * 0.5 * (lo + hi);
+      }
+      return 0.05 + 0.95 * (1 - Math.cbrt(e));
+    }
+
+    process(left, right, n, sidechain) {
+      const y0 = this.cy, y1 = this.y;
+      const hasKey = sidechain && sidechain.left;
+      // Nothing to do: no depth, and the gain has settled back at unity.
+      if (y0 <= 1e-6 && y1 <= 1e-6 && this.gain === 1) {
+        this.cy = y1;
+        return;
+      }
+
+      const releaseSec = root.MSProduct.map.releaseMs(this.x) / 1000;
+      const phaseInc = 1 / (releaseSec * this.sr);
+      const compRel = 1 - Math.exp(-1 / (releaseSec / 3 * this.sr));
+      const ARM = 0.0631, REARM = 0.0316;       // -24 dBFS, -30 dBFS
+      const kL = hasKey ? sidechain.left : null;
+      const kR = hasKey ? (sidechain.right || sidechain.left) : null;
+
+      for (let i = 0; i < n; i++) {
+        const y = y0 + (y1 - y0) * ((i + 1) / n);
+
+        // Key follower.
+        let k = 0;
+        if (hasKey) { const a = Math.abs(kL[i]), b = Math.abs(kR[i]); k = a > b ? a : b; }
+        this.keyEnv += (k - this.keyEnv) * (k > this.keyEnv ? this.followAtt : this.followRel);
+
+        if (this.mode === 1) {
+          // Smooth: duck follows key level (soft, saturating curve).
+          const target = Math.min(1, this.keyEnv / 0.5);
+          this.env += (target - this.env) * (target > this.env ? this.compAtt : compRel);
+        } else {
+          if (this.armed && this.keyEnv > ARM) { this.phase = 0; this.armed = false; }
+          else if (!this.armed && this.keyEnv < REARM) this.armed = true;
+          if (this.phase < 1) this.phase = Math.min(1, this.phase + phaseInc);
+          this.env = this.shape(this.mode, this.phase);
+        }
+
+        const db = -30 * y * this.env;
+        const target = db > -0.0001 ? 1 : Math.pow(10, db / 20);
+        this.gain += (target - this.gain) * this.smoothK;
+        if (Math.abs(this.gain - 1) < 1e-7 && target === 1) this.gain = 1;
+
+        left[i] *= this.gain;
+        if (right) right[i] *= this.gain;
+      }
+      this.cy = y1;
+    }
+  }
+
   // ProductSlots.cpp createStage()
   function createStage(index) {
+    if (index === 0) return new DuckerStage();
     if (index === 1) return new TapeStage();
     if (index === 2) return new VinylStage();
     if (index === 3) return new CrusherStage();
@@ -559,6 +695,7 @@
   root.MSStages = {
     SlotStage: SlotStage,
     PassThroughStage: PassThroughStage,
+    DuckerStage: DuckerStage,
     CrusherStage: CrusherStage,
     TapeStage: TapeStage,
     VinylStage: VinylStage,

@@ -33,7 +33,7 @@ so the port is the **product layer only**.
 
 | Slot | Stage | State |
 |---|---|---|
-| 1 Ducker | `PassThroughStage` | not started |
+| 1 Ducker | `DuckerStage` | built in web, ready to port. Needs `HasSidechain = true`. No latency. |
 | 2 Tape | `TapeStage` | built in web, ready to port. Reports 10 ms latency (fixed delay line center). |
 | 3 Vinyl | `VinylStage` | built in web, ready to port. No latency. Noise is generated in the stage (xorshift32 RNG). |
 | 4 Crusher | `CrusherStage` | built in web, ready to port (see comments in `product/stages.js`) |

@@ -78,7 +78,7 @@
   root.MSProduct = {
     name: 'Machine Science',
     subtitle: 'machine room bus',
-    version: 'web 0.5',
+    version: 'web 0.6',
     presets: [{ name: 'init', slots: null }],
     // ProductConfig.h
     SlotsReorderable: false,
