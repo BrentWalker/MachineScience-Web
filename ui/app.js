@@ -22,7 +22,7 @@
 
   // ---------- Audio ----------
   let ctx = null, ready = null, node = null, post = null, playing = false, source = 'beat';
-  let keyOn = true, demo = {}, fileBuffer = null, micStream = null, srcNodes = [];
+  let keyOn = true, demo = {}, fileBuffer = null, fileEl = null, fileElSrc = null, micStream = null, srcNodes = [];
   const meters = { inPeak: 0, outPeak: 0, keyPeak: 0 };
   window.MSMeters = meters;
 
@@ -79,9 +79,16 @@
       status('use headphones with the mic');
       return true;
     }
-    if (source === 'file' && !fileBuffer) { $('fileInput').click(); return false; }
+    if (source === 'file' && !fileBuffer && !fileEl) { $('fileInput').click(); return false; }
     const t = ctx.currentTime + 0.05;
-    if (source === 'file') {
+    if (source === 'file' && !fileBuffer) {
+      // Streaming fallback for files the decoder refused.
+      fileElSrc.connect(node, 0, 0);
+      fileEl.currentTime = 0;
+      try { await fileEl.play(); } catch (e) { status('that file did not play'); return false; }
+      srcNodes.push({ stop() { fileEl.pause(); }, disconnect() { fileElSrc.disconnect(); } });
+      if (keyOn) loop(await fourOnFloor(), 1, t);
+    } else if (source === 'file') {
       loop(fileBuffer, 0, t);
       if (keyOn) loop(await fourOnFloor(), 1, t);
     } else {
@@ -108,7 +115,14 @@
   });
   document.querySelectorAll('#source button').forEach(b => b.addEventListener('click', async () => {
     const s = b.dataset.src;
-    if (s === 'file') { $('fileInput').click(); return; }
+    if (s === 'file') {
+      // Start audio inside this tap. iOS only unlocks audio during a tap,
+      // and the file picker's answer arrives after the tap is over.
+      ensureAudio().catch(() => {});
+      if (ctx && ctx.state !== 'running') ctx.resume();
+      $('fileInput').click();
+      return;
+    }
     selectSource(s);
     if (playing) showPlaying(await start());
   }));
@@ -118,15 +132,47 @@
     $('keyBtn').setAttribute('aria-pressed', keyOn);
     if (playing) showPlaying(await start());
   });
+  function readFile(f) {
+    if (f.arrayBuffer) return f.arrayBuffer();
+    return new Promise((ok, fail) => {
+      const r = new FileReader();
+      r.onload = () => ok(r.result); r.onerror = () => fail(r.error);
+      r.readAsArrayBuffer(f);
+    });
+  }
+  function decode(bytes) {
+    // Callback form too: older Safari only supports that one.
+    return new Promise((ok, fail) => {
+      const p = ctx.decodeAudioData(bytes, ok, fail);
+      if (p && p.then) p.then(ok, fail);
+    });
+  }
   $('fileInput').addEventListener('change', async e => {
-    const f = e.target.files[0];
-    e.target.value = '';
+    const f = e.target.files && e.target.files[0];
     if (!f) return;
     status('loading');
-    try {
-      await ensureAudio();
-      fileBuffer = await ctx.decodeAudioData(await f.arrayBuffer());
-    } catch (err) { status('that file did not load'); return; }
+    try { await ensureAudio(); } catch (err) { status('audio is blocked here'); return; }
+    if (playing) { stopSources(); showPlaying(false); }
+    let buf = null;
+    try { buf = await decode(await readFile(f)); } catch (err) { buf = null; }
+    e.target.value = '';
+    if (buf) {
+      fileBuffer = buf;
+    } else {
+      // Decoder said no (some MP3s on iOS). Stream it through an audio
+      // element instead, which uses the system player.
+      try {
+        if (!fileEl) {
+          fileEl = new Audio();
+          fileEl.loop = true;
+          fileEl.setAttribute('playsinline', '');
+          fileElSrc = ctx.createMediaElementSource(fileEl);
+        }
+        if (fileEl.src) URL.revokeObjectURL(fileEl.src);
+        fileEl.src = URL.createObjectURL(f);
+        fileBuffer = null;
+      } catch (err) { status('that file did not load'); return; }
+    }
     selectSource('file');
     showPlaying(await start());
     if (playing) status(f.name.length > 40 ? f.name.slice(0, 38) + '...' : f.name);
